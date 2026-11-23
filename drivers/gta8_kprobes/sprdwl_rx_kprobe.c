@@ -2,26 +2,21 @@
 /*
  * sprdwl_rx_kprobe.c
  *
- * Out-of-tree diagnostic + mitigation for the SM-X205 LineageOS port.
+ * Diagnostic and mitigation for the RX-path double-free in the vendor
+ * sprdwl_ng.ko. Probes `sprdwl_free_data(void *ptr, int is_page)` at entry.
  *
- * Probes the vendor sprdwl_ng.ko's `sprdwl_free_data(void *ptr, int is_page)`
- * at entry. Two complementary detection strategies flag double-frees:
+ * Refcount check: for is_page=1 (page-frag) frees, reads the head page's
+ * _refcount. refcount <= 0 means the page was already freed, a definite
+ * double-free. With mitigate=1 (default) it is neutralized by zeroing x0
+ * and x1, so the function frees NULL (a no-op).
  *
- * 1. Hash-table: records recently freed ptrs; a repeat within window_ms
- *    is a candidate double-free.
- * 2. Refcount: for is_page=1 (page-frag) frees, reads the backing page's
- *    actual _refcount via virt_to_head_page + page_count.  refcount <= 0
- *    means the page was already freed — definitive double-free.
+ * Repeat check (track_repeats=1, default off): records recently freed
+ * pointers in an address hash and logs a repeat within window_ms. Log
+ * only: netdev_alloc_frag() recycles a fully put frag page, so the same
+ * address legitimately comes back within milliseconds under load.
  *
- * With mitigate=1 (default), a confirmed double-free is neutralized by
- * zeroing x0 and x1 so the function executes `kfree(NULL)` (a no-op).
- *
- * v2 (2026-04-17): fast-path optimisation — the ring buffer, strscpy,
- * and pr_info are only touched on dup/refcount_bad events.  The common
- * no-dup path does only: NULL check, refcount read, hash lookup + update
- * under spinlock, and an atomic counter bump.  This cuts per-call
- * overhead from ~200 cycles to ~50 to reduce SDIO latency pressure on
- * the CM4 watchdog.
+ * The common path stays lock-free: NULL check, refcount read, counter.
+ * Only flagged events take the lock and write the ring buffer.
  *
  * Load after sprdwl_ng.ko.
  */
@@ -47,9 +42,13 @@
 #define RING_SIZE     512u
 #define RING_MASK     (RING_SIZE - 1u)
 
+static bool track_repeats;
+module_param(track_repeats, bool, 0644);
+MODULE_PARM_DESC(track_repeats, "Log address repeats within window_ms (log only, default false)");
+
 static unsigned int window_ms = 15000;
 module_param(window_ms, uint, 0644);
-MODULE_PARM_DESC(window_ms, "Hash-table repeat-detection window in ms (default 15000)");
+MODULE_PARM_DESC(window_ms, "Repeat-detection window in ms with track_repeats (default 15000)");
 
 static bool verbose;
 module_param(verbose, bool, 0644);
@@ -102,10 +101,9 @@ static int handler_pre(struct kprobe *p, struct pt_regs *regs)
 	u32   is_page    = (u32)regs->regs[1];
 	unsigned long lr = regs->regs[30];
 	unsigned long now = jiffies;
-	unsigned long window = msecs_to_jiffies(window_ms);
 	struct slot  *s;
 	unsigned long flags;
-	u32 idx;
+	bool track;
 	bool hash_hit = false;
 	bool refcount_bad = false;
 	int  rc = 0;
@@ -113,34 +111,33 @@ static int handler_pre(struct kprobe *p, struct pt_regs *regs)
 	if (!ptr)
 		return 0;
 
-	/*
-	 * Refcount check for page-frag frees: if the head page's refcount
-	 * is already <= 0, the page was freed — this free is definitely bogus.
-	 * Do this outside the spinlock (atomic read, no locking needed).
-	 */
+	atomic64_inc(&total_calls);
+
+	/* A page-frag free of an already freed page is a double-free. */
 	if (is_page) {
-		struct page *head = virt_to_head_page(ptr);
-		rc = page_count(head);
+		rc = page_count(virt_to_head_page(ptr));
 		if (rc <= 0)
 			refcount_bad = true;
 	}
 
-	idx = slot_idx(ptr);
-	s = &slots[idx];
+	track = READ_ONCE(track_repeats);
+	if (!track && !refcount_bad) {
+		if (unlikely(verbose))
+			pr_info("sprdwl_rx_kprobe: ptr=%px is_page=%u rc=%d cpu=%u lr=0x%lx\n",
+				ptr, is_page, rc, smp_processor_id(), lr);
+		return 0;
+	}
+
+	s = &slots[slot_idx(ptr)];
 
 	spin_lock_irqsave(&lock, flags);
 
-	atomic64_inc(&total_calls);
-
-	/* Hash-table repeat check */
-	if (s->ptr == ptr && time_before_eq(now, s->ts + window))
+	if (track && s->ptr == ptr &&
+	    time_before_eq(now, s->ts + msecs_to_jiffies(window_ms)))
 		hash_hit = true;
 
 	if (refcount_bad || hash_hit) {
-		/*
-		 * Slow path: record the event in the ring buffer.
-		 * Only taken on actual or candidate double-frees.
-		 */
+		/* Record the flagged event in the ring buffer. */
 		struct event *e = &ring[ring_head & RING_MASK];
 
 		ring_head++;
@@ -184,10 +181,7 @@ static int handler_pre(struct kprobe *p, struct pt_regs *regs)
 		return 0;
 	}
 
-	/*
-	 * Fast path: no dup detected.  Update the hash slot and return.
-	 * No ring buffer write, no strscpy, no pr_info (unless verbose).
-	 */
+	/* No repeat: remember this pointer for the next check. */
 	s->ptr     = ptr;
 	s->ts      = now;
 	s->lr      = lr;
@@ -224,8 +218,9 @@ static int events_show(struct seq_file *m, void *v)
 
 	seq_printf(m,
 		   "total_calls=%llu total_dups=%llu total_blocked=%llu "
-		   "window_ms=%u mitigate=%u ring=%u/%u\n",
-		   calls, dups, blocked, window_ms, mitigate, span, RING_SIZE);
+		   "track_repeats=%u window_ms=%u mitigate=%u ring=%u/%u\n",
+		   calls, dups, blocked, track_repeats, window_ms, mitigate,
+		   span, RING_SIZE);
 	seq_puts(m, "# idx ts_j dup blk cpu pid rc lr              ptr              is_page prev_cpu prev_lr         comm\n");
 
 	for (i = 0; i < span; i++) {
@@ -305,8 +300,8 @@ static int __init krxp_init(void)
 		debugfs_create_u32("window_ms",     0644, dbg_dir, &window_ms);
 	}
 
-	pr_info("sprdwl_rx_kprobe: armed at %s@%px (window=%ums mitigate=%u)\n",
-		TARGET_SYM, kp.addr, window_ms, mitigate);
+	pr_info("sprdwl_rx_kprobe: armed at %s@%px (mitigate=%u track_repeats=%u window=%ums)\n",
+		TARGET_SYM, kp.addr, mitigate, track_repeats, window_ms);
 	return 0;
 }
 
@@ -315,7 +310,7 @@ static void __exit krxp_exit(void)
 	unregister_kprobe(&kp);
 	debugfs_remove_recursive(dbg_dir);
 	pr_info("sprdwl_rx_kprobe: disarmed (calls=%llu dups=%llu blocked=%llu)\n",
-		atomic64_read(&total_calls), total_dups, total_blocked);
+		(u64)atomic64_read(&total_calls), total_dups, total_blocked);
 }
 
 module_init(krxp_init);

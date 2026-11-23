@@ -25,11 +25,11 @@ config GTA8_SPRDWL_RX_KPROBE
 	depends on KPROBES
 	default n
 	help
-	  Kprobe on sprdwl_free_data() that detects descriptor
-	  re-processing (the double-free vector that wedges /data on a
-	  WiFi reset). When the kprobe fires for the same descriptor
-	  twice in a row it short-circuits the second free, preventing
-	  the panic chain. See device/samsung/gta8 history for the
-	  full root-cause analysis. Build as a module.
+	  Kprobe on sprdwl_free_data() that blocks RX-path double-frees
+	  (the vector that wedges /data on a WiFi reset). When a page-frag
+	  free targets a page whose refcount is already zero, the free is
+	  turned into a no-op, preventing the panic chain. The
+	  track_repeats parameter additionally logs address repeats
+	  (diagnostic only, off by default). Build as a module.
 
 endmenu
