@@ -81,12 +81,20 @@
  */
 #define SPRD_PMIC_WDT_RETRY_UNTIL_S	250
 #define SPRD_PMIC_WDT_TX_TIMEOUT_MS	100
+/* Register snapshots after the hand-over show the firmware reload the count. */
+#define SPRD_PMIC_WDT_LOG_DELAY_S	2
+#define SPRD_PMIC_WDT_LOG_READS		2
 #define SPRD_PMIC_WDTEN_MAGIC "e551"
 #define SPRD_PMIC_WDT_CMD_RESET		"watchdog on"
 #define SPRD_PMIC_WDT_CMD_IRQ_ONLY	"watchdog rstoff"
 #define SPRD_PMIC_WDTEN_MAGIC_LEN_MAX  10
 
 #define PMIC_WDT_WAKE_UP_MS 2000
+
+enum sprd_pmic_wdt_stage {
+	SPRD_PMIC_WDT_ARMING,
+	SPRD_PMIC_WDT_LOGGING,
+};
 
 struct sprd_pmic_wdt {
 	struct regmap		*regmap;
@@ -97,7 +105,9 @@ struct sprd_pmic_wdt {
 	struct kthread_worker wdt_kworker;
 	struct kthread_work wdt_kwork;
 	struct task_struct *wdt_thread;
+	enum sprd_pmic_wdt_stage stage;
 	unsigned int attempts;
+	unsigned int log_reads;
 	bool stopping;
 };
 
@@ -123,6 +133,52 @@ static int sprd_pmic_wdt_send(struct sprd_pmic_wdt *wdt)
 		return ret;
 
 	return ret == len ? 0 : -EIO;
+}
+
+static int sprd_pmic_wdt_read_pair(struct sprd_pmic_wdt *wdt, u32 low_reg,
+				   u32 high_reg, u32 *val)
+{
+	u32 low, high;
+	int ret;
+
+	ret = regmap_read(wdt->regmap, wdt->base + low_reg, &low);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(wdt->regmap, wdt->base + high_reg, &high);
+	if (ret)
+		return ret;
+
+	*val = (high & SPRD_PMIC_WDT_LOW_VALUE_MASK) << SPRD_PMIC_WDT_CNT_HIGH_SHIFT |
+	       (low & SPRD_PMIC_WDT_LOW_VALUE_MASK);
+	return 0;
+}
+
+/* Read-only; INT_RAW is a raw status and does not clear on read. */
+static void sprd_pmic_wdt_log_regs(struct sprd_pmic_wdt *wdt, const char *stage)
+{
+	u32 ctrl, int_raw, load, cnt;
+	int ret;
+
+	ret = regmap_read(wdt->regmap, wdt->base + SPRD_PMIC_WDT_CTRL, &ctrl);
+	if (!ret)
+		ret = regmap_read(wdt->regmap, wdt->base + SPRD_PMIC_WDT_INT_RAW,
+				  &int_raw);
+	if (!ret)
+		ret = sprd_pmic_wdt_read_pair(wdt, SPRD_PMIC_WDT_LOAD_LOW,
+					      SPRD_PMIC_WDT_LOAD_HIGH, &load);
+	if (!ret)
+		ret = sprd_pmic_wdt_read_pair(wdt, SPRD_PMIC_WDT_CNT_LOW,
+					      SPRD_PMIC_WDT_CNT_HIGH, &cnt);
+	if (ret) {
+		dev_err(wdt->dev, "%s: cannot read the watchdog registers: %d\n",
+			stage, ret);
+		return;
+	}
+
+	dev_info(wdt->dev, "%s: ctrl %#x int_raw %#x load %u (%u s) cnt %u (%u s)\n",
+		 stage, ctrl, int_raw, load, load / SPRD_PMIC_WDT_CNT_STEP,
+		 cnt, cnt / SPRD_PMIC_WDT_CNT_STEP);
 }
 
 static enum alarmtimer_restart sprd_pimc_wdt_init_by_alarm(struct alarm *p, ktime_t t)
@@ -155,11 +211,22 @@ static void sprd_pimc_wdt_work(struct kthread_work *work)
 	if (READ_ONCE(pmic_wdt->stopping))
 		return;
 
+	if (pmic_wdt->stage == SPRD_PMIC_WDT_LOGGING) {
+		sprd_pmic_wdt_log_regs(pmic_wdt, "after send");
+		if (++pmic_wdt->log_reads < SPRD_PMIC_WDT_LOG_READS)
+			alarm_start_relative(&pmic_wdt->wdt_timer,
+					     ktime_set(SPRD_PMIC_WDT_LOG_DELAY_S, 0));
+		return;
+	}
+
 	ret = sprd_pmic_wdt_send(pmic_wdt);
 	pmic_wdt->attempts++;
 	if (!ret) {
 		dev_info(dev, "sent \"%s\" to the PM firmware (attempt %u)\n",
 			 cmd, pmic_wdt->attempts);
+		pmic_wdt->stage = SPRD_PMIC_WDT_LOGGING;
+		alarm_start_relative(&pmic_wdt->wdt_timer,
+				     ktime_set(SPRD_PMIC_WDT_LOG_DELAY_S, 0));
 		return;
 	}
 
@@ -175,6 +242,7 @@ static void sprd_pimc_wdt_work(struct kthread_work *work)
 
 	dev_crit(dev, "\"%s\" not sent after %u attempts (%lld s): %d, the PM firmware does not own the PMIC watchdog\n",
 		 cmd, pmic_wdt->attempts, uptime_s, ret);
+	sprd_pmic_wdt_log_regs(pmic_wdt, "not sent");
 }
 
 static bool sprd_pimc_wdt_en(void)
@@ -243,6 +311,7 @@ static int sprd_pmic_wdt_probe(struct platform_device *pdev)
 	pmic_wdt->dev = &pdev->dev;
 	pmic_wdt->wdten = sprd_pimc_wdt_en();
 	platform_set_drvdata(pdev, pmic_wdt);
+	sprd_pmic_wdt_log_regs(pmic_wdt, "probe");
 	device_init_wakeup(pmic_wdt->dev, true);
 
 	kthread_init_worker(&pmic_wdt->wdt_kworker);
