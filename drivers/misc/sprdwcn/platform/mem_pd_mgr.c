@@ -622,7 +622,12 @@ int mem_pd_mgr(enum wcn_sub_sys subsys, int val)
 			}
 			mem_pd.wifi_state = THREAD_CREATE;
 			mem_pd_power_switch(subsys, val);
-			mem_pd_download_mem_bin(subsys);
+			if (mem_pd_download_mem_bin(subsys)) {
+				/* never start the CP on a missing or partial segment */
+				mem_pd.wifi_state = THREAD_DELETE;
+				mem_pd_power_switch(subsys, FALSE);
+				goto mem_pd_err;
+			}
 			/* avoid fake interrupt , and reinit */
 			reinit_completion(&(mem_pd.wifi_open_completion));
 			ap_int_cp_wifi_bin_done(subsys);
@@ -664,7 +669,12 @@ int mem_pd_mgr(enum wcn_sub_sys subsys, int val)
 			}
 			mem_pd.bt_state = THREAD_CREATE;
 			mem_pd_power_switch(subsys, val);
-			mem_pd_download_mem_bin(subsys);
+			if (mem_pd_download_mem_bin(subsys)) {
+				/* never start the CP on a missing or partial segment */
+				mem_pd.bt_state = THREAD_DELETE;
+				mem_pd_power_switch(subsys, FALSE);
+				goto mem_pd_err;
+			}
 			/* avoid fake interrupt, and reinit */
 			reinit_completion(&(mem_pd.bt_open_completion));
 			ap_int_cp_wifi_bin_done(subsys);
