@@ -58,6 +58,84 @@
 static int clktype = -1;
 module_param(clktype, int, 0444);
 
+/*
+ * marlin.btwf_fw: optional BTWF firmware file, root only
+ * (/sys/module/marlin/parameters/btwf_fw, or marlin.btwf_fw= on the kernel
+ * command line).
+ *
+ * Empty (default): no change.  The BTWF download uses wcnmodem.bin until the
+ * first miss and then the wcnmodem partition.
+ *
+ * Set: every BTWF download requests the named file through the firmware_class
+ * search path and loads nothing else.  A BTWF download happens only when the
+ * chip powers up from all-off; at runtime the Wi-Fi driver keeps the chip on,
+ * so in practice the file is used from the next boot (command line, file in
+ * /vendor/firmware) or the next power-up from all-off.  There is no partition
+ * fallback: if the file cannot be requested, is shorter than
+ * SEC_IMAGE_HDR_SIZE, is larger than FIRMWARE_MAX_SIZE (0xe7400 with
+ * CONFIG_UMW2652) or is a signed (SEC_IMAGE_MAGIC) image, the download fails
+ * with an error, that power-up fails and nothing is written to the chip.
+ * The file is a raw unsigned image, i.e. the bytes the partition path loads.
+ *
+ * Names: ASCII [A-Za-z0-9._-], at most BTWF_FW_NAME_LEN - 1 characters, not
+ * starting with '.'; one trailing newline is ignored.
+ */
+#define BTWF_FW_NAME_LEN	64
+static char btwf_fw_name[BTWF_FW_NAME_LEN];
+static DEFINE_MUTEX(btwf_fw_lock);
+
+static bool btwf_fw_name_char_ok(char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+
+static int btwf_fw_set(const char *val, const struct kernel_param *kp)
+{
+	size_t len = strlen(val);
+	size_t i;
+
+	if (len && val[len - 1] == '\n')
+		len--;
+	if (len >= BTWF_FW_NAME_LEN)
+		return -ENAMETOOLONG;
+	if (len && val[0] == '.')
+		return -EINVAL;
+	for (i = 0; i < len; i++)
+		if (!btwf_fw_name_char_ok(val[i]))
+			return -EINVAL;
+
+	mutex_lock(&btwf_fw_lock);
+	memcpy(btwf_fw_name, val, len);
+	btwf_fw_name[len] = '\0';
+	mutex_unlock(&btwf_fw_lock);
+	if (len)
+		pr_info("marlin: btwf_fw set to '%.*s'\n", (int)len, val);
+	else
+		pr_info("marlin: btwf_fw cleared\n");
+
+	return 0;
+}
+
+static int btwf_fw_get(char *buffer, const struct kernel_param *kp)
+{
+	int n;
+
+	mutex_lock(&btwf_fw_lock);
+	n = scnprintf(buffer, PAGE_SIZE, "%s\n", btwf_fw_name);
+	mutex_unlock(&btwf_fw_lock);
+
+	return n;
+}
+
+static const struct kernel_param_ops btwf_fw_ops = {
+	.set = btwf_fw_set,
+	.get = btwf_fw_get,
+};
+module_param_cb(btwf_fw, &btwf_fw_ops, NULL, 0600);
+MODULE_PARM_DESC(btwf_fw,
+		 "BTWF firmware file for each BTWF download, no partition fallback; empty: unchanged");
+
 #ifndef REG_PMU_APB_XTL_WAIT_CNT0
 #define REG_PMU_APB_XTL_WAIT_CNT0 0xe42b00ac
 #endif
@@ -833,6 +911,59 @@ static int gnss_download_firmware(void)
 	return 0;
 }
 
+/*
+ * Returns 1 when btwf_fw is empty, 0 with *fw holding the configured file, or
+ * a negative error (logged; *fw released) when the configured file is
+ * unusable.  The caller must not fall back to another image in that case.
+ */
+static int btwf_fw_request(const struct firmware **fw)
+{
+	const struct sys_img_header *hdr;
+	char name[BTWF_FW_NAME_LEN];
+	int err;
+
+	mutex_lock(&btwf_fw_lock);
+	strscpy(name, btwf_fw_name, sizeof(name));
+	mutex_unlock(&btwf_fw_lock);
+	if (!name[0])
+		return 1;
+
+	err = request_firmware_direct(fw, name, NULL);
+	if (err < 0) {
+		pr_err("marlin: btwf_fw %s request failed (%d), BTWF power-up fails, no partition fallback\n",
+		       name, err);
+		return err;
+	}
+	if ((*fw)->size > FIRMWARE_MAX_SIZE) {
+		pr_err("marlin: btwf_fw %s size %zu exceeds limit %zu, BTWF power-up fails, nothing written\n",
+		       name, (*fw)->size, (size_t)FIRMWARE_MAX_SIZE);
+		err = -EFBIG;
+		goto release;
+	}
+	if ((*fw)->size < SEC_IMAGE_HDR_SIZE) {
+		pr_err("marlin: btwf_fw %s size %zu below minimum %zu, BTWF power-up fails, nothing written\n",
+		       name, (*fw)->size, (size_t)SEC_IMAGE_HDR_SIZE);
+		err = -EINVAL;
+		goto release;
+	}
+	hdr = (const struct sys_img_header *)(*fw)->data;
+	if (hdr->magic_num == SEC_IMAGE_MAGIC) {
+		pr_err("marlin: btwf_fw %s is a signed image (magic %#x), refused, BTWF power-up fails, nothing written\n",
+		       name, (unsigned int)SEC_IMAGE_MAGIC);
+		err = -EINVAL;
+		goto release;
+	}
+	pr_info("marlin: btwf_fw %s loaded, %zu bytes\n", name, (*fw)->size);
+
+	return 0;
+
+release:
+	release_firmware(*fw);
+	*fw = NULL;
+
+	return err;
+}
+
 /* BT WIFI FM download */
 static int btwifi_download_firmware(void)
 {
@@ -843,6 +974,14 @@ static int btwifi_download_firmware(void)
 	char *tx_img_ptr = NULL;
 	u32 sec_img_magic, tx_img_size;
 	struct sys_img_header *pimghdr = NULL;
+
+	err = btwf_fw_request(&firmware);
+	if (err < 0)
+		return err;
+	if (err == 0) {
+		buf = marlin_dev->write_buffer;
+		goto have_firmware;
+	}
 
 	if (marlin_dev->is_btwf_in_sysfs) {
 		err = marlin_download_from_partition();
@@ -860,6 +999,7 @@ static int btwifi_download_firmware(void)
 		return err;
 	}
 
+have_firmware:
 	pimghdr = (struct sys_img_header *)(firmware->data);
 	sec_img_magic = pimghdr->magic_num;
 	if (sec_img_magic == SEC_IMAGE_MAGIC) {
