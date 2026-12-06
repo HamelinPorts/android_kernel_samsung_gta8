@@ -73,7 +73,17 @@
 #define SPRD_PMIC_WDT_FEEDTIME		45
 
 #define SPRD_PMIC_WDT_CHECKTIME		40
+#define SPRD_PMIC_WDT_RETRY_S		5
+/*
+ * The PMIC watchdog runs from the bootloader with a 300 s reset timeout
+ * that ends about 280 s into the kernel boot, and only the PM firmware
+ * feeds it once it has the command. Leave a margin before that point.
+ */
+#define SPRD_PMIC_WDT_RETRY_UNTIL_S	250
+#define SPRD_PMIC_WDT_TX_TIMEOUT_MS	100
 #define SPRD_PMIC_WDTEN_MAGIC "e551"
+#define SPRD_PMIC_WDT_CMD_RESET		"watchdog on"
+#define SPRD_PMIC_WDT_CMD_IRQ_ONLY	"watchdog rstoff"
 #define SPRD_PMIC_WDTEN_MAGIC_LEN_MAX  10
 
 #define PMIC_WDT_WAKE_UP_MS 2000
@@ -87,31 +97,32 @@ struct sprd_pmic_wdt {
 	struct kthread_worker wdt_kworker;
 	struct kthread_work wdt_kwork;
 	struct task_struct *wdt_thread;
-
+	unsigned int attempts;
+	bool stopping;
 };
 
-static int sprd_pmic_wdt_enable(struct sprd_pmic_wdt *wdt, bool en)
+static const char *sprd_pmic_wdt_cmd(struct sprd_pmic_wdt *wdt)
 {
-	int nwrite;
-	int timeout = 100;
-	char *p_cmd;
-	int len;
+	return wdt->wdten ? SPRD_PMIC_WDT_CMD_RESET : SPRD_PMIC_WDT_CMD_IRQ_ONLY;
+}
 
-	if (en)
-		p_cmd = "watchdog on";
-	else
-		p_cmd = "watchdog rstoff";
+static int sprd_pmic_wdt_send(struct sprd_pmic_wdt *wdt)
+{
+	char cmd[sizeof(SPRD_PMIC_WDT_CMD_IRQ_ONLY)];
+	int len, ret;
 
-	len = strlen(p_cmd) + 1;
-	nwrite =
-		sbuf_write(SIPC_ID_PM_SYS, SMSG_CH_TTY, 0,
-			   p_cmd, len,
-			   msecs_to_jiffies(timeout));
+	ret = sbuf_status(SIPC_ID_PM_SYS, SMSG_CH_TTY);
+	if (ret)
+		return ret;
 
-	if (nwrite != len)
-		return -ENODEV;
+	/* The firmware parses a NUL-terminated string. */
+	len = strscpy(cmd, sprd_pmic_wdt_cmd(wdt), sizeof(cmd)) + 1;
+	ret = sbuf_write(SIPC_ID_PM_SYS, SMSG_CH_TTY, 0, cmd, len,
+			 msecs_to_jiffies(SPRD_PMIC_WDT_TX_TIMEOUT_MS));
+	if (ret < 0)
+		return ret;
 
-	return 0;
+	return ret == len ? 0 : -EIO;
 }
 
 static enum alarmtimer_restart sprd_pimc_wdt_init_by_alarm(struct alarm *p, ktime_t t)
@@ -120,25 +131,50 @@ static enum alarmtimer_restart sprd_pimc_wdt_init_by_alarm(struct alarm *p, ktim
 						 struct sprd_pmic_wdt,
 						 wdt_timer);
 
-	dev_info(pmic_wdt->dev, "sprd_pimc_wdt_init_by_alarm enter!\n");
-
 	pm_wakeup_event(pmic_wdt->dev, PMIC_WDT_WAKE_UP_MS);
 	kthread_queue_work(&pmic_wdt->wdt_kworker, &pmic_wdt->wdt_kwork);
-
 
 	return ALARMTIMER_NORESTART;
 }
 
+/*
+ * The PM channel only comes up once userspace has loaded the PM firmware,
+ * which a slow boot can delay past the first attempt: retry until shortly
+ * before the bootloader's watchdog timeout ends.
+ */
 static void sprd_pimc_wdt_work(struct kthread_work *work)
 {
 	struct sprd_pmic_wdt *pmic_wdt = container_of(work,
 						 struct sprd_pmic_wdt,
 						 wdt_kwork);
+	struct device *dev = pmic_wdt->dev;
+	const char *cmd = sprd_pmic_wdt_cmd(pmic_wdt);
+	s64 uptime_s;
+	int ret;
 
-	dev_info(pmic_wdt->dev, "sprd_pimc_wdt_work enter!\n");
+	if (READ_ONCE(pmic_wdt->stopping))
+		return;
 
-	if (sprd_pmic_wdt_enable(pmic_wdt, pmic_wdt->wdten))
-		dev_err(pmic_wdt->dev, "failed to set pmic wdt %d!\n", pmic_wdt->wdten);
+	ret = sprd_pmic_wdt_send(pmic_wdt);
+	pmic_wdt->attempts++;
+	if (!ret) {
+		dev_info(dev, "sent \"%s\" to the PM firmware (attempt %u)\n",
+			 cmd, pmic_wdt->attempts);
+		return;
+	}
+
+	uptime_s = ktime_divns(ktime_get_boottime(), NSEC_PER_SEC);
+	if (uptime_s < SPRD_PMIC_WDT_RETRY_UNTIL_S) {
+		dev_warn_ratelimited(dev, "attempt %u to send \"%s\" failed: %d, retrying in %d s\n",
+				     pmic_wdt->attempts, cmd, ret,
+				     SPRD_PMIC_WDT_RETRY_S);
+		alarm_start_relative(&pmic_wdt->wdt_timer,
+				     ktime_set(SPRD_PMIC_WDT_RETRY_S, 0));
+		return;
+	}
+
+	dev_crit(dev, "\"%s\" not sent after %u attempts (%lld s): %d, the PM firmware does not own the PMIC watchdog\n",
+		 cmd, pmic_wdt->attempts, uptime_s, ret);
 }
 
 static bool sprd_pimc_wdt_en(void)
@@ -232,6 +268,9 @@ static int sprd_pmic_wdt_probe(struct platform_device *pdev)
 
 static void sprd_pmic_wdt_stop(struct sprd_pmic_wdt *pmic_wdt)
 {
+	WRITE_ONCE(pmic_wdt->stopping, true);
+	/* Work already past the stopping check may re-arm the alarm once. */
+	kthread_cancel_work_sync(&pmic_wdt->wdt_kwork);
 	alarm_cancel(&pmic_wdt->wdt_timer);
 	kthread_flush_worker(&pmic_wdt->wdt_kworker);
 	kthread_stop(pmic_wdt->wdt_thread);
