@@ -204,11 +204,9 @@ static int sprd_pmic_wdt_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	alarm_init(&pmic_wdt->wdt_timer, ALARM_BOOTTIME, sprd_pimc_wdt_init_by_alarm);
-	now = ktime_get_boottime();
-	add = ktime_set(SPRD_PMIC_WDT_CHECKTIME, 0);
-	alarm_start(&pmic_wdt->wdt_timer, ktime_add(now, add));
-
+	pmic_wdt->dev = &pdev->dev;
+	pmic_wdt->wdten = sprd_pimc_wdt_en();
+	platform_set_drvdata(pdev, pmic_wdt);
 	device_init_wakeup(pmic_wdt->dev, true);
 
 	kthread_init_worker(&pmic_wdt->wdt_kworker);
@@ -216,15 +214,18 @@ static int sprd_pmic_wdt_probe(struct platform_device *pdev)
 	pmic_wdt->wdt_thread = kthread_run(kthread_worker_fn, &pmic_wdt->wdt_kworker,
 					   "pmic_wdt_worker");
 	if (IS_ERR(pmic_wdt->wdt_thread)) {
-		pmic_wdt->wdt_thread = NULL;
-		dev_err(&pdev->dev, "failed to run pmic_wdt_thread:\n");
-	} else {
-		sched_setscheduler(pmic_wdt->wdt_thread, SCHED_FIFO, &param);
+		ret = PTR_ERR(pmic_wdt->wdt_thread);
+		dev_err(&pdev->dev, "failed to run pmic_wdt_thread: %d\n", ret);
+		device_init_wakeup(pmic_wdt->dev, false);
+		return ret;
 	}
+	sched_setscheduler(pmic_wdt->wdt_thread, SCHED_FIFO, &param);
 
-	pmic_wdt->wdten = sprd_pimc_wdt_en();
-	pmic_wdt->dev = &pdev->dev;
-	platform_set_drvdata(pdev, pmic_wdt);
+	/* Armed last: the alarm queues work on the worker set up above. */
+	alarm_init(&pmic_wdt->wdt_timer, ALARM_BOOTTIME, sprd_pimc_wdt_init_by_alarm);
+	now = ktime_get_boottime();
+	add = ktime_set(SPRD_PMIC_WDT_CHECKTIME, 0);
+	alarm_start(&pmic_wdt->wdt_timer, ktime_add(now, add));
 
 	return ret;
 }
