@@ -2913,7 +2913,13 @@ int start_marlin(enum wcn_sub_sys subsys)
 #endif
 
 #ifndef CONFIG_WCN_PCIE
-	return mem_pd_mgr(subsys, true);
+	if (mem_pd_mgr(subsys, true)) {
+		/* the subsystem did not start: drop its power vote again */
+		marlin_set_power(subsys, false);
+		return -1;
+	}
+
+	return 0;
 #else
 
 	return 0;
