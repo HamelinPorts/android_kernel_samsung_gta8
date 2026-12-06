@@ -91,6 +91,12 @@
 
 #define PMIC_WDT_WAKE_UP_MS 2000
 
+/* Test aid: an early first attempt exercises the retry path. */
+static unsigned int first_attempt_s = SPRD_PMIC_WDT_CHECKTIME;
+module_param(first_attempt_s, uint, 0444);
+MODULE_PARM_DESC(first_attempt_s,
+		 "Seconds from probe to the first PM firmware hand-over attempt (default 40)");
+
 enum sprd_pmic_wdt_stage {
 	SPRD_PMIC_WDT_ARMING,
 	SPRD_PMIC_WDT_LOGGING,
@@ -326,10 +332,14 @@ static int sprd_pmic_wdt_probe(struct platform_device *pdev)
 	}
 	sched_setscheduler(pmic_wdt->wdt_thread, SCHED_FIFO, &param);
 
+	if (first_attempt_s != SPRD_PMIC_WDT_CHECKTIME)
+		dev_info(&pdev->dev, "first hand-over attempt in %u s\n",
+			 first_attempt_s);
+
 	/* Armed last: the alarm queues work on the worker set up above. */
 	alarm_init(&pmic_wdt->wdt_timer, ALARM_BOOTTIME, sprd_pimc_wdt_init_by_alarm);
 	now = ktime_get_boottime();
-	add = ktime_set(SPRD_PMIC_WDT_CHECKTIME, 0);
+	add = ktime_set(first_attempt_s, 0);
 	alarm_start(&pmic_wdt->wdt_timer, ktime_add(now, add));
 
 	return ret;
