@@ -2112,7 +2112,8 @@ static void pre_gnss_download_firmware(struct work_struct *work)
 /*
  * Result of the last BTWF download.  marlin_set_power() clears it under
  * power_lock before it schedules download_wq and reads it after
- * download_done; the completion orders the accesses.
+ * download_done; the completion orders the accesses, the _ONCE accessors
+ * mark them as shared with the download work.
  */
 static int btwf_download_err;
 
@@ -2129,7 +2130,7 @@ static void pre_btwifi_download_sdio(struct work_struct *work)
 		 * is kept because the error path of marlin_set_power() puts it.
 		 */
 		pr_err("marlin: BTWF download failed (%d)\n", err);
-		btwf_download_err = err < 0 ? err : -EIO;
+		WRITE_ONCE(btwf_download_err, err < 0 ? err : -EIO);
 		sprdwcn_bus_runtime_get();
 		complete(&marlin_dev->download_done);
 		return;
@@ -2454,7 +2455,7 @@ static int marlin_set_power(enum wcn_sub_sys subsys, int val)
 		marlin_dev->power_state, strno(subsys), val);
 	init_completion(&marlin_dev->download_done);
 	init_completion(&marlin_dev->gnss_download_done);
-	btwf_download_err = 0;
+	WRITE_ONCE(btwf_download_err, 0);
 
 	/*  power on */
 	if (val) {
@@ -2496,9 +2497,9 @@ static int marlin_set_power(enum wcn_sub_sys subsys, int val)
 				pr_err("marlin download timeout\n");
 				goto out;
 			}
-			if (btwf_download_err) {
+			if (READ_ONCE(btwf_download_err)) {
 				pr_err("marlin download failed (%d)\n",
-				       btwf_download_err);
+				       READ_ONCE(btwf_download_err));
 				goto out;
 			}
 			atomic_set(&marlin_dev->download_finish_flag, 1);
@@ -2626,9 +2627,9 @@ static int marlin_set_power(enum wcn_sub_sys subsys, int val)
 					pr_err("marlin download timeout\n");
 					goto out;
 				}
-				if (btwf_download_err) {
+				if (READ_ONCE(btwf_download_err)) {
 					pr_err("marlin download failed (%d)\n",
-					       btwf_download_err);
+					       READ_ONCE(btwf_download_err));
 					goto out;
 				}
 				atomic_set(&marlin_dev->download_finish_flag,
@@ -2660,9 +2661,9 @@ static int marlin_set_power(enum wcn_sub_sys subsys, int val)
 					pr_err("marlin download timeout\n");
 					goto out;
 				}
-				if (btwf_download_err) {
+				if (READ_ONCE(btwf_download_err)) {
 					pr_err("marlin download failed (%d)\n",
-					       btwf_download_err);
+					       READ_ONCE(btwf_download_err));
 					goto out;
 				}
 				atomic_set(&marlin_dev->download_finish_flag,
