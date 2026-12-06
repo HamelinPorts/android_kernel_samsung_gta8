@@ -405,7 +405,8 @@ static int sdio_read_mem_from_cp(void)
 		pr_err("%s bt save mem bin error:%d", __func__, err);
 		return err;
 	}
-	WCN_INFO("%s save wifi/bt mem bin ok\n", __func__);
+	WCN_INFO("%s save wifi/bt mem bin ok (wifi %u, bt %u bytes)\n",
+		 __func__, mem_info_cp.wifi_size, mem_info_cp.bt_size);
 
 	return 0;
 }
@@ -449,6 +450,16 @@ static int mem_pd_read_add_from_cp(void)
 		WCN_ERR("%s mem_pd read  wifi end addr error:%d\n",
 			__func__, ret);
 		return ret;
+	}
+	/*
+	 * The bounds come from the running image. Refuse a reversed range or a
+	 * size kmalloc() cannot serve instead of allocating from garbage.
+	 */
+	if (bt_end <= bt_begin || bt_end - bt_begin > KMALLOC_MAX_SIZE ||
+	    wifi_end <= wifi_begin || wifi_end - wifi_begin > KMALLOC_MAX_SIZE) {
+		WCN_ERR("%s bad segment bounds: bt %#x-%#x wifi %#x-%#x\n",
+			__func__, bt_begin, bt_end, wifi_begin, wifi_end);
+		return -EINVAL;
 	}
 	mem_info_cp.chip_id = marlin_get_wcn_chipid();
 	mem_info_cp.bt_begin_addr = bt_begin + SDIO_CP_BASE_ADD;
