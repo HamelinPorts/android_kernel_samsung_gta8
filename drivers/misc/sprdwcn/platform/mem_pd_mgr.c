@@ -63,6 +63,20 @@
 static struct mem_pd_t mem_pd;
 static struct mem_pd_meminfo_t mem_info_cp;
 
+/* Drop the saved WiFi/BT segments; the next CP boot saves them again. */
+static void mem_pd_free_bin(void)
+{
+	kfree(mem_pd.wifi_mem);
+	mem_pd.wifi_mem = NULL;
+	kfree(mem_pd.bt_mem);
+	mem_pd.bt_mem = NULL;
+	kfree(mem_pd.wifi_clear);
+	mem_pd.wifi_clear = NULL;
+	kfree(mem_pd.bt_clear);
+	mem_pd.bt_clear = NULL;
+	mem_pd.bin_save_done = 0;
+}
+
 /* return 0, no download ini; return 1, need download ini */
 unsigned int mem_pd_wifi_state(void)
 {
@@ -455,30 +469,15 @@ static int mem_pd_read_add_from_cp(void)
 	mem_info_cp.wifi_iram_mask = 0xE0000000;
 	mem_info_cp.wifi_dram_mask = 0x1FFF0000;
 #endif
+	mem_pd_free_bin();
 	mem_pd.wifi_mem = kmalloc(mem_info_cp.wifi_size, GFP_KERNEL);
-	if (!mem_pd.wifi_mem) {
-		WCN_INFO("mem pd wifi save buff malloc Failed.\n");
-		return MEM_PD_ERR;
-	}
 	mem_pd.bt_mem = kmalloc(mem_info_cp.bt_size, GFP_KERNEL);
-	if (!mem_pd.bt_mem) {
-		kfree(mem_pd.wifi_mem);
-		WCN_INFO("mem pd bt save buff malloc Failed.\n");
-		return MEM_PD_ERR;
-	}
 	mem_pd.wifi_clear = kmalloc(mem_info_cp.wifi_size, GFP_KERNEL);
-	if (!mem_pd.wifi_clear) {
-		kfree(mem_pd.wifi_mem);
-		kfree(mem_pd.bt_mem);
-		WCN_INFO("mem pd clear buff malloc Failed.\n");
-		return MEM_PD_ERR;
-	}
 	mem_pd.bt_clear = kmalloc(mem_info_cp.bt_size, GFP_KERNEL);
-	if (!mem_pd.bt_clear) {
-		kfree(mem_pd.wifi_mem);
-		kfree(mem_pd.bt_mem);
-		kfree(mem_pd.wifi_clear);
-		WCN_INFO("mem pd clear buff malloc Failed.\n");
+	if (!mem_pd.wifi_mem || !mem_pd.bt_mem ||
+	    !mem_pd.wifi_clear || !mem_pd.bt_clear) {
+		mem_pd_free_bin();
+		WCN_ERR("mem pd save buffer allocation failed\n");
 		return MEM_PD_ERR;
 	}
 	memset(mem_pd.wifi_clear, 0x0, mem_info_cp.wifi_size);
@@ -499,15 +498,17 @@ int mem_pd_save_bin(void)
 		mem_pd.cp_version = 1;
 		return 0;
 	}
+	mutex_lock(&mem_pd.mem_pd_lock);
 	if (mem_pd.bin_save_done == 0) {
-		mem_pd.bin_save_done = 1;
 		WCN_INFO("cp first power on");
-		mem_pd_read_add_from_cp();
-		sdio_read_mem_from_cp();
-		/* save to char[] */
+		if (!mem_pd_read_add_from_cp() && !sdio_read_mem_from_cp())
+			mem_pd.bin_save_done = 1;
+		else
+			mem_pd_free_bin();
 	} else
 		WCN_INFO("cp not first power on %s do nothing\n",
 			 __func__);
+	mutex_unlock(&mem_pd.mem_pd_lock);
 	mem_pd_power_switch(MARLIN_WIFI, FALSE);
 	mem_pd_power_switch(MARLIN_BLUETOOTH, FALSE);
 	WCN_INFO("wifi/bt mem power down\n");
@@ -586,6 +587,10 @@ static int mem_pd_download_mem_bin(int subsys)
 		WCN_INFO("%s, bt mem download ok\n", __func__);
 	break;
 	default:
+		return MEM_PD_ERR;
+	}
+	if (!mem) {
+		WCN_ERR("%s no saved segment for subsys %d\n", __func__, subsys);
 		return MEM_PD_ERR;
 	}
 	err = sprdwcn_bus_direct_write(addr, mem, len);
@@ -701,11 +706,17 @@ mem_pd_err:
 
 		return -1;
 }
+/*
+ * Runs on every chip power on and off. The next CP boot may run another
+ * BTWF image, so forget the saved segments and the mem_pd detection.
+ */
 int mem_pd_poweroff_deinit(void)
 {
-	if (mem_pd.cp_version)
-		return 0;
 	WCN_INFO("mem_pd_chip_poweroff_deinit\n");
+	mutex_lock(&mem_pd.mem_pd_lock);
+	if (mem_pd.bin_save_done)
+		WCN_INFO("drop the saved wifi/bt segments\n");
+	mem_pd_free_bin();
 	mem_pd.wifi_state = 0;
 	mem_pd.bt_state = 0;
 	mem_pd.cp_version = 0;
@@ -715,6 +726,7 @@ int mem_pd_poweroff_deinit(void)
 	reinit_completion(&(mem_pd.bt_open_completion));
 	reinit_completion(&(mem_pd.bt_close_completion));
 	reinit_completion(&(mem_pd.save_bin_completion));
+	mutex_unlock(&mem_pd.mem_pd_lock);
 
 	return 0;
 }
@@ -744,16 +756,9 @@ int mem_pd_exit(void)
 	/* atomic_set(&(slp_mgr.cp2_state), STAY_SLPING); */
 	/* sleep_active_modules = 0; */
 	/* wake_cnt = 0; */
+	mem_pd_free_bin();
 	mutex_destroy(&(mem_pd.mem_pd_lock));
 	/* mutex_destroy(&(slp_mgr.wakeup_lock)); */
-	kfree(mem_pd.wifi_mem);
-	mem_pd.wifi_mem = NULL;
-	kfree(mem_pd.bt_mem);
-	mem_pd.bt_mem = NULL;
-	kfree(mem_pd.wifi_clear);
-	kfree(mem_pd.bt_clear);
-	mem_pd.wifi_clear = NULL;
-	mem_pd.bt_clear = NULL;
 	WCN_INFO("%s ok!\n", __func__);
 
 	return 0;
