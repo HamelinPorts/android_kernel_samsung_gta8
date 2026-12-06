@@ -230,19 +230,32 @@ static int sprd_pmic_wdt_probe(struct platform_device *pdev)
 	return ret;
 }
 
-static int sprd_pmic_wdt_remove(struct platform_device *pdev)
+static void sprd_pmic_wdt_stop(struct sprd_pmic_wdt *pmic_wdt)
 {
-	struct sprd_pmic_wdt *pmic_wdt = dev_get_drvdata(&pdev->dev);
-
+	alarm_cancel(&pmic_wdt->wdt_timer);
 	kthread_flush_worker(&pmic_wdt->wdt_kworker);
 	kthread_stop(pmic_wdt->wdt_thread);
+}
+
+static int sprd_pmic_wdt_remove(struct platform_device *pdev)
+{
+	struct sprd_pmic_wdt *pmic_wdt = platform_get_drvdata(pdev);
+
+	sprd_pmic_wdt_stop(pmic_wdt);
+	device_init_wakeup(pmic_wdt->dev, false);
 
 	return 0;
+}
+
+static void sprd_pmic_wdt_shutdown(struct platform_device *pdev)
+{
+	sprd_pmic_wdt_stop(platform_get_drvdata(pdev));
 }
 
 static struct platform_driver sprd_pmic_wdt_driver = {
 	.probe = sprd_pmic_wdt_probe,
 	.remove = sprd_pmic_wdt_remove,
+	.shutdown = sprd_pmic_wdt_shutdown,
 	.driver = {
 		.name = "sprd-pmic-wdt",
 		.of_match_table = sprd_pmic_wdt_of_match,
